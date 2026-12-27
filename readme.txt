@@ -4,7 +4,7 @@ Tags: calendar, events, hoa, scheduling, community
 Requires at least: 5.8
 Tested up to: 6.5
 Requires PHP: 8.0
-Stable tag: 1.1.35
+Stable tag: 1.1.36-RC1
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -51,6 +51,12 @@ For busy volunteers looking for a true, effortless "What-You-See-Is-What-You-Get
 3. The simple event editor features straightforward menus designed for everyday volunteers.
 
 == Changelog ==
+
+= 1.1.36 =
+* Privacy: resident-only events are now removed on the server for visitors who are not logged in. Before, they were only hidden by the page.
+* Privacy: event owners' and category delegates' email addresses are no longer sent to other visitors.
+* Privacy: the compiled calendar file can no longer be downloaded from the uploads folder.
+* Fixed: "Add to your Calendar" failed with an error. It now includes changed, moved and cancelled dates.
 
 = 1.1.25 =
 * Initial release on the WordPress plugin repository.

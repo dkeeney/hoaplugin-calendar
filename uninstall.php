@@ -43,6 +43,7 @@ if ( get_option( 'hoaplugin_nuke_on_delete' ) == '1' ) {
     delete_option('hoa_start_day');
     delete_option('hoa_cal_version');
     delete_option('hoaplugin_defaults_installed');
+    delete_option('hoa_cal_file_key');
     
     // D. Delete Pro License Options (to leave the database perfectly clean)
     delete_option( 'hoaplugin_pro_activation_token' );

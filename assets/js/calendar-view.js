@@ -353,7 +353,15 @@ document.addEventListener('DOMContentLoaded', function() {
 
 async function loadData() {
         try {
-            const response = await fetch(window.hoaplugin_config.jsonUrl);
+            // The server only sends resident events to someone who is logged in, so the login cookie must go along:
+            // on "www." and non-"www." addresses of the same site, ask the one this page was opened on.
+            const dataUrl = new URL(window.hoaplugin_config.jsonUrl, window.location.href);
+            const bare = h => h.replace(/^www\./i, '');
+            if (dataUrl.host !== window.location.host && bare(dataUrl.host) === bare(window.location.host)) {
+                dataUrl.protocol = window.location.protocol;
+                dataUrl.host = window.location.host;
+            }
+            const response = await fetch(dataUrl.href, { credentials: 'same-origin' });
             const data = await response.json();
             window.hoaplugin_allEvents = data.events || [];
             window.hoaplugin_eventInstances = {};
@@ -768,7 +776,7 @@ function renderAgendaView(agendaApp) {
         });
 
         const isToday = (e.date === todayStr);
-        const webcal = getWebcalBtn(e.pivot_id || e.id)
+        const webcal = getWebcalBtn(e.pivot_id || e.id, e.export_key)
 
         // DAY HEADER BLOCK
         if (e.date !== lastDate) {
@@ -938,7 +946,7 @@ window.hoaplugin_openDayModal = function(dateStr) {
             // who can edit?  The admin or the delegate.
             const canEdit = window.hoaplugin_config.isAdmin || 
                 (e.owner_email && e.owner_email.toLowerCase() === window.hoaplugin_config.userEmail.toLowerCase());
-            const webcal = getWebcalBtn(e.id);
+            const webcal = getWebcalBtn(e.id, e.export_key);
 
             html += `
                 <li class="modal-event-card"
@@ -1116,7 +1124,7 @@ function showEventDetail(ev) {
     const ticketHtml = (isTicketed) ?
         `<div style="margin: 20px 0;"><p>Ticketed Event.  Get tickets at front desk.</p> ${costHtml} </div>`: '';
 
-    const webcal = getWebcalBtn(ev.pivot_id || ev.id);
+    const webcal = getWebcalBtn(ev.pivot_id || ev.id, ev.export_key);
 
     activeContent.innerHTML = `
         <div class="template-content" style="text-align:left; color:#333;">
@@ -1222,10 +1230,10 @@ window.hoaplugin_updateFlyerHint = function() {
 /**
  * Generates an icon with webcal:// URL for subscribing to an event
  */
-function getWebcalBtn(eventId) {
+function getWebcalBtn(eventId, exportKey) {
     // Swap http/https for webcal protocol
     const baseUrl = window.hoaplugin_data.ajax_url.replace(/^https?:\/\//i, 'webcal://');
-    const exportUrl = `${baseUrl}?action=hoa_export_event&event_id=${eventId}`;
+    const exportUrl = `${baseUrl}?action=hoa_export_event&event_id=${eventId}${exportKey ? '&key=' + encodeURIComponent(exportKey) : ''}`;
 
     // ADDED onclick="event.stopPropagation()" so it doesn't trigger the row click!
     const exportBtn = `<a href="${exportUrl}" class="hoa-export-btn" title="Subscribe to Calendar" onclick="event.stopPropagation()">📅 Add to your Calendar</a>`;

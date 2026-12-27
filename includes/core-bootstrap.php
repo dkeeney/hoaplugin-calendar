@@ -74,22 +74,101 @@ function hoa_get_compiler() {
 add_action('wp_ajax_hoa_get_calendar_json', 'hoa_serve_calendar_json');
 add_action('wp_ajax_nopriv_hoa_get_calendar_json', 'hoa_serve_calendar_json');
 
-function hoa_serve_calendar_json() {
-    // 1. Allow companion plugin to intercept the path
-    $default_path = HOAPLUGIN_DATA_DIR . '/calendar-events.json';
-    $path = apply_filters( 'hoa_calendar_json_path', $default_path );
+/**
+ * Full path of the compiled calendar data. It holds resident-only events and owner emails, and uploads/ can be
+ * downloaded by anyone, so the name contains a random key. Never print this path or build a URL from it.
+ */
+function hoa_calendar_data_path() {
+    $key = get_option( 'hoa_cal_file_key' );
+    if ( ! is_string( $key ) || ! preg_match( '/^[a-f0-9]{32}$/', $key ) ) {
+        delete_option( 'hoa_cal_file_key' );
+        add_option( 'hoa_cal_file_key', bin2hex( random_bytes( 16 ) ) );   // add_option: the first of two parallel requests wins
+        $key = get_option( 'hoa_cal_file_key' );
+    }
+    $path = HOAPLUGIN_DATA_DIR . '/calendar-events-' . $key . '.json';
 
-    // 2. Check if the file actually exists on the server
-    if ( ! file_exists( $path ) ) {
+    // Versions up to 1.1.35 used a fixed, guessable name: move that file out of public view.
+    $old = HOAPLUGIN_DATA_DIR . '/calendar-events.json';
+    if ( file_exists( $old ) ) {
+        // Both exist when someone went back to an old version and updated again: the newer file counts.
+        if ( file_exists( $path ) && filemtime( $path ) > filemtime( $old ) ) {
+            wp_delete_file( $old );
+        } elseif ( ! @rename( $old, $path ) ) {   // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
+            return $old;                          // no permission to rename: keep the calendar working
+        }
+    }
+    return $path;
+}
+add_action( 'admin_init', 'hoa_calendar_data_path' );   // moves the old file right after an update
+
+/**
+ * May the current visitor see resident-only events? Default: anyone logged in (the same rule the page uses).
+ */
+function hoa_calendar_can_view_resident_events() {
+    return (bool) apply_filters( 'hoa_calendar_can_view_resident_events', is_user_logged_in() );
+}
+
+/**
+ * Compiled calendar data with everything removed that this visitor may not see. Returns null if there is no data.
+ */
+function hoa_calendar_visible_data() {
+    // Allow companion plugin to intercept the path
+    $path = apply_filters( 'hoa_calendar_json_path', hoa_calendar_data_path() );
+    $data = file_exists( $path ) ? json_decode( file_get_contents( $path ), true ) : null;
+    if ( ! is_array( $data ) || ! isset( $data['events'] ) || ! is_array( $data['events'] ) ) return null;
+    if ( current_user_can( 'manage_options' ) ) {
+        $resident = true;
+        $email    = null;     // admins see every owner
+        $my_cats  = array();
+    } else {
+        $resident = hoa_calendar_can_view_resident_events();
+        $user     = wp_get_current_user();
+        $email    = strtolower( (string) $user->user_email );
+        $my_cats  = $email !== '' ? array_map( 'intval', (array) hoa_get_repo()->get_user_delegated_categories( $email ) ) : array();
+    }
+
+    $events = array();
+    $keys   = array();
+    foreach ( $data['events'] as $e ) {
+        $for_residents = isset( $e['visibility'] ) && $e['visibility'] !== 'public';
+        if ( $for_residents && ! $resident ) continue;
+        if ( $email !== null ) {
+            $mine = $email !== '' && isset( $e['owner_email'] ) && strtolower( $e['owner_email'] ) === $email;
+            if ( ! $mine ) {
+                unset( $e['owner_email'] );
+                if ( ! in_array( (int) ( $e['category_id'] ?? 0 ), $my_cats, true ) ) unset( $e['setup_notes'] );
+            }
+        }
+        if ( $for_residents ) {     // lets a phone calendar, which can't log in, subscribe to this one event
+            $id = (int) $e['id'];
+            if ( ! isset( $keys[ $id ] ) ) $keys[ $id ] = hoa_calendar_export_key( $id );
+            $e['export_key'] = $keys[ $id ];
+        }
+        $events[] = $e;
+    }
+    $data['events'] = $events;
+    return $data;
+}
+
+function hoa_calendar_export_key( $event_id ) {
+    return substr( wp_hash( 'hoa_cal_export|' . (int) $event_id ), 0, 24 );
+}
+
+function hoa_serve_calendar_json() {
+    $data = hoa_calendar_visible_data();
+    if ( $data === null ) {
         wp_send_json_error( 'Calendar data file not found on server.', 404 );
     }
 
-    // 3. Set headers so the browser treats this as a JSON file
+    // The answer depends on who is asking, so no shared cache may keep it.
+    nocache_headers();
+    header( 'Vary: Cookie', false );
     header( 'Content-Type: application/json; charset=utf-8' );
-    header( 'Access-Control-Allow-Origin: *' ); 
+    if ( ! hoa_calendar_can_view_resident_events() ) {
+        header( 'Access-Control-Allow-Origin: *' );    // public data only
+    }
 
-    // 4. Read the file and spit it out
-    echo file_get_contents( $path );
+    echo wp_json_encode( $data );
     exit;
 }
 // ------------------------------
@@ -195,7 +274,11 @@ function hoa_enqueue_calendar_scripts() {
     
     // Fetch data for the JS
     $locations = $repo->get_locations();
-    $categories = $repo->get_categories();
+    $categories = array_map( function( $c ) {      // printed in the page source: never include the delegates' emails
+        $c = clone $c;
+        unset( $c->delegate_emails );
+        return $c;
+    }, (array) $repo->get_categories() );
     $upload_dir = wp_upload_dir();
     $bg_dir = apply_filters('hoa_background_url', HOAPLUGIN_DATA_URL . '/backgrounds/');
 
@@ -413,6 +496,16 @@ function hoa_handle_get_event_details() {
 
     $repo = hoa_get_repo();
     $event = $repo->get($event_id); // This uses your JOINed get() method
+
+    // Raw event rows (owner email, setup notes) are only for people who can edit this event
+    if ( ! current_user_can('manage_options') ) {
+        $email  = strtolower( (string) wp_get_current_user()->user_email );
+        $master = ( $event && ! empty( $event->parent_id ) ) ? $repo->get( (int) $event->parent_id ) : $event;
+        $owner  = $master ? strtolower( (string) $master->owner_email ) : '';
+        if ( $email === '' || ! $event || ( $owner !== $email && ! $repo->is_category_delegate( $email, (int) $master->category_id ) ) ) {
+            wp_send_json_error('You do not have permission to edit this event.');
+        }
+    }
 
     if ($event) {
         // Map DB fields to JS-friendly keys if they differ
@@ -693,108 +786,76 @@ add_action('wp_ajax_hoa_export_event', 'hoa_ajax_export_event');
 add_action('wp_ajax_nopriv_hoa_export_event', 'hoa_ajax_export_event');
 
 function hoa_ajax_export_event() {
-    $event_id = intval($_GET['event_id'] ?? 0);
-    if (!$event_id) wp_die('Invalid Event ID');
-    $site_domain = wp_parse_url(home_url(), PHP_URL_HOST);
+    $event_id = isset( $_GET['event_id'] ) ? absint( $_GET['event_id'] ) : 0;   // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+    if ( ! $event_id ) wp_die( 'Invalid Event ID', '', array( 'response' => 400 ) );
 
-    $repo = hoa_get_repo();
-    $target_event = $repo->get($event_id);
-    if (!$target_event) wp_die('Event not found');
+    // The compiled data already has every date worked out (changed series, cancelled and moved days), so use that.
+    $path = apply_filters( 'hoa_calendar_json_path', hoa_calendar_data_path() );
+    $data = file_exists( $path ) ? json_decode( file_get_contents( $path ), true ) : null;
+    $all  = is_array( $data ) && isset( $data['events'] ) ? (array) $data['events'] : array();
 
-    // If they clicked a child pivot, we want to export the whole series starting from the Master
-    $family_root_id = !empty($target_event->parent_id) ? $target_event->parent_id : $target_event->id;
-    
-    // 1. Get the Master
-    $master_event = $repo->get($family_root_id);
-    
-    // 2. Get all children (Pivots and single-instance moves)
-    global $wpdb;
-    $table_name = $repo->get_table_name();
-    $family_members = $wpdb->get_results($wpdb->prepare(
-        "SELECT * FROM $table_name WHERE parent_id = %d AND status = 'active' ORDER BY start_datetime ASC", 
-        $family_root_id
-    ));
-
-    // 3. Get all "Holes" (Cancellations) for this family tree
-    $exceptions = $wpdb->get_results($wpdb->prepare(
-        "SELECT * FROM $table_name WHERE (id = %d OR parent_id = %d) AND status = 'cancelled'", 
-        $family_root_id, $family_root_id
-    ));
-
-    $now = date('Ymd\THis');
-    $ics = [];
-    $ics[] = "BEGIN:VCALENDAR";
-    $ics[] = "VERSION:2.0";
-    $ics[] = "PRODID:-//HOAPLUGIN//Calendar Engine//EN";
-    $ics[] = "CALSCALE:GREGORIAN";
-    $ics[] = "X-WR-CALNAME:" . escape_ics_text($master_event->title); // Names the subscription
-
-    // Helper function to generate a VEVENT block
-    $build_vevent = function($ev) use ($now, $exceptions) {
-        $dtstart = date('Ymd\THis', strtotime($ev->start_datetime));
-        $dtend   = date('Ymd\THis', strtotime($ev->end_datetime));
-        
-        $block = [];
-        $block[] = "BEGIN:VEVENT";
-        // Link all family members to the same core UID so the calendar knows they are related
-        $block[] = "UID:hoaplugin-family-{$ev->id}@{$site_domain}";
-        $block[] = "DTSTAMP:{$now}";
-        $block[] = "DTSTART:{$dtstart}";
-        $block[] = "DTEND:{$dtend}";
-        $block[] = "SUMMARY:" . escape_ics_text($ev->title);
-        
-        if (!empty($ev->location)) {
-            $block[] = "LOCATION:" . escape_ics_text($ev->location);
-        }
-        if (!empty($ev->description)) {
-            $block[] = "DESCRIPTION:" . escape_ics_text(wp_strip_all_tags($ev->description));
-        }
-
-        // Add the RRule
-        if (!empty($ev->rrule)) {
-            $clean_rule = trim(str_ireplace('RRULE:', '', $ev->rrule));
-            $block[] = "RRULE:{$clean_rule}";
-        }
-
-        // Add EXDATEs (Holes) that belong to this specific era
-        foreach ($exceptions as $ex) {
-            $ex_target = !empty($ex->parent_id) ? $ex->parent_id : $ex->id;
-            if ($ex_target == $ev->id) {
-                // EXDATE format: YYYYMMDDTHHMMSS
-                $ex_date = date('Ymd\THis', strtotime($ex->start_datetime));
-                $block[] = "EXDATE:{$ex_date}";
-            }
-        }
-
-        $block[] = "END:VEVENT";
-        return $block;
-    };
-
-    // --- RENDER THE FAMILY TREE ---
-    
-    // Output the Master
-    $ics = array_merge($ics, $build_vevent($master_event));
-
-    // Output all Child Pivots
-    if (!empty($family_members)) {
-        foreach ($family_members as $child) {
-            $ics = array_merge($ics, $build_vevent($child));
-        }
+    // If they clicked a changed part of a series, export the whole series
+    $root = 0;
+    foreach ( $all as $e ) {
+        if ( (int) $e['id'] === $event_id ) { $root = $event_id; break; }
+        if ( ! $root && (int) ( $e['pivot_id'] ?? 0 ) === $event_id ) $root = (int) $e['id'];
+    }
+    $events = array();
+    $for_residents = false;
+    foreach ( $all as $e ) {
+        if ( ! $root || (int) $e['id'] !== $root || ( $e['status'] ?? 'active' ) !== 'active' ) continue;
+        $events[] = $e;
+        if ( isset( $e['visibility'] ) && $e['visibility'] !== 'public' ) $for_residents = true;
     }
 
-    $ics[] = "END:VCALENDAR";
+    // Same answer for "not there" and "not for you", so nobody can probe for resident-only events
+    $key = isset( $_GET['key'] ) ? sanitize_text_field( wp_unslash( $_GET['key'] ) ) : '';   // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+    if ( ! $events || ( $for_residents && ! hoa_calendar_can_view_resident_events() && ! hash_equals( hoa_calendar_export_key( $root ), $key ) ) ) {
+        wp_die( 'Event not found', '', array( 'response' => 404 ) );
+    }
 
-    header('Content-Type: text/calendar; charset=utf-8');
-    header('Content-Disposition: attachment; filename="hoaplugin-events.ics"');
-    
-    // iCalendar spec requires CRLF line endings
-    echo implode("\r\n", $ics);
+    $domain = wp_parse_url( home_url(), PHP_URL_HOST );
+    $zone   = wp_timezone();
+    $utc    = new DateTimeZone( 'UTC' );
+    $stamp  = gmdate( 'Ymd\THis\Z' );
+    $ics = array( 'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//HOAPLUGIN//Calendar Engine//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+        'X-WR-CALNAME:' . escape_ics_text( $events[0]['title'] ) );
+    foreach ( $events as $e ) {
+        $start = new DateTime( $e['date'] . ' ' . $e['start_time'], $zone );
+        $end   = new DateTime( $e['date'] . ' ' . $e['end_time'], $zone );
+        if ( $end < $start ) $end->modify( '+1 day' );      // runs past midnight
+        $ics[] = 'BEGIN:VEVENT';
+        $ics[] = 'UID:hoaplugin-' . $root . '-' . $start->format( 'Ymd\THi' ) . '@' . $domain;
+        $ics[] = 'DTSTAMP:' . $stamp;
+        $ics[] = 'DTSTART:' . $start->setTimezone( $utc )->format( 'Ymd\THis\Z' );
+        $ics[] = 'DTEND:' . $end->setTimezone( $utc )->format( 'Ymd\THis\Z' );
+        $ics[] = 'SUMMARY:' . escape_ics_text( $e['title'] );
+        if ( ! empty( $e['location'] ) )    $ics[] = 'LOCATION:' . escape_ics_text( $e['location'] );
+        if ( ! empty( $e['description'] ) ) $ics[] = 'DESCRIPTION:' . escape_ics_text( trim( wp_strip_all_tags( $e['description'] ) ) );
+        $ics[] = 'END:VEVENT';
+    }
+    $ics[] = 'END:VCALENDAR';
+
+    nocache_headers();
+    header( 'Content-Type: text/calendar; charset=utf-8' );
+    header( 'Content-Disposition: attachment; filename="hoaplugin-events.ics"' );
+    // iCalendar: CRLF line endings, and lines of at most 75 bytes (longer ones continue after a space)
+    foreach ( $ics as $line ) {
+        while ( strlen( $line ) > 74 ) {
+            $n = 74;
+            while ( ( ord( $line[ $n ] ) & 0xC0 ) === 0x80 ) $n--;      // don't cut a character in half
+            $part = substr( $line, 0, $n );
+            echo $part . "\r\n";                         // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+            $line = ' ' . substr( $line, strlen( $part ) );
+        }
+        echo $line . "\r\n";                             // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+    }
     exit;
 }
 
 function escape_ics_text($string) {
-    $string = str_replace(array('\\', ',', ';', "\n"), array('\\\\', '\,', '\;', '\\n'), $string);
-    return $string;
+    $string = html_entity_decode( (string) $string, ENT_QUOTES, 'UTF-8' );
+    return str_replace( array( "\\", ',', ';', "\r\n", "\n", "\r" ), array( "\\\\", "\\,", "\\;", "\\n", "\\n", '' ), $string );
 }
 
 

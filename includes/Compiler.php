@@ -18,7 +18,7 @@ class Compiler {
         } else {
             // 2. Otherwise, check the DB option or use the WP default
             $upload_dir = wp_upload_dir();
-            $this->json_path = HOAPLUGIN_DATA_DIR . '/calendar-events.json';
+            $this->json_path = \hoa_calendar_data_path();   // private file name, see core-bootstrap.php
         }
     }
 
@@ -109,7 +109,6 @@ class Compiler {
             'events' => $final_manifest
         ];
 
-        error_log("Baking saved to: " . $this->json_path);
         $dir = dirname($this->json_path);
         if (!file_exists($dir)) wp_mkdir_p($dir);
 
